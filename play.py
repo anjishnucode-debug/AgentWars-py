@@ -20,7 +20,7 @@ Available Actions (returned by `on_turn`):
     - Requires `state.has_bomb` to be `True` (otherwise the server rejects it).
     - Consumes your turn: you stay in place and do not leave a new trail.
     - When the countdown reaches `0`, it detonates in a 3x3 blast centered on
-      the bomb's tile, destroying trails and obstacles and eliminating any agent
+      the bomb's tile, destroying trails but NOT obstacles, and eliminating any agent
       caught inside (hitting both agents results in a draw).
 """
 
@@ -35,9 +35,9 @@ from client import (
     StartInfo,
     TurnState,
     move,
-    place_bomb,
     run_agent,
 )
+from warcore_integration import build_decision_pipeline, choose_action
 
 # Persistent state shared across all matches in a session.
 tournament_state: dict[str, Any] = {
@@ -53,10 +53,12 @@ def setup_match(
     tournament_state: dict[str, Any],
 ) -> dict[str, Any]:
     """Called once when a match starts. Return your per-match state."""
+    rng = random.Random()
     return {
         "match_id": start.match_id,
         "you": start.you,
-        "rng": random.Random(),
+        "rng": rng,
+        "decision_pipeline": build_decision_pipeline(rng),
     }
 
 
@@ -65,19 +67,8 @@ def on_turn(
     match_state: dict[str, Any],
     tournament_state: dict[str, Any],
 ) -> Action:
-    """Called each turn. Return `move(direction)` or `place_bomb(countdown)`."""
-    legal = state.board.legal_moves()
-    if not legal:
-        return move("N")
-
-    """ Example bomb usage:
-    if state.has_bomb:
-        return place_bomb(3)
-    """
-    _ = place_bomb
-
-    chosen = match_state["rng"].choice(legal)
-    return move(chosen)  # type: ignore[arg-type]
+    """Use WARCORE to choose among SDK Action objects for this turn."""
+    return choose_action(state, match_state["decision_pipeline"])
 
 
 def on_match_end(
