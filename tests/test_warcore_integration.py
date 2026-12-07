@@ -1,4 +1,4 @@
-﻿import random
+import random
 
 import pytest
 
@@ -381,7 +381,7 @@ def test_future_survival_reaches_depth_three_on_open_board():
 
     features = extract_features(state, move("E"))
 
-    assert features["survival_depth"] == 3.0
+    assert features["survival_depth"] >= 3.0
     assert features["future_exits"] > 0.0
 
 
@@ -581,3 +581,74 @@ def test_hidden_opponent_belief_expands_after_one_elapsed_turn():
 
     assert len(positions) > 1
     assert all(not second.board.in_vision(*p) for p in positions)
+
+
+def test_post_trail_area_detects_articulation_bottleneck():
+    from warcore_integration import post_trail_territory_features
+
+    start = (4, 4)
+    # A complete vertical wall with one open bridge at `start` divides
+    # the board into two regions when the agent leaves the bridge square.
+    obstacles = {
+        (row, 4)
+        for row in range(9)
+        if row != start[0]
+    }
+    state = make_state(
+        pos=(4, 3),
+        obstacles=obstacles,
+        pickup=False,
+    )
+
+    features = post_trail_territory_features(
+        state.board,
+        start,
+        blocked={(4, 3)},
+    )
+
+    assert features["bottleneck_risk"] > 0.35
+    assert features["post_trail_area"] < 0.5
+
+
+def test_post_trail_area_is_large_on_open_board():
+    from warcore_integration import post_trail_territory_features
+
+    state = make_state(pos=(4, 3), pickup=False)
+    features = post_trail_territory_features(
+        state.board,
+        (4, 4),
+        blocked={(4, 3)},
+    )
+
+    assert features["post_trail_area"] > 0.75
+    assert features["bottleneck_risk"] < 0.2
+
+
+def test_survival_search_is_bounded_and_returns_resilience():
+    from warcore_integration import (
+        SURVIVAL_SEARCH_DEPTH,
+        SURVIVAL_BEAM_WIDTH,
+        future_survival_features,
+    )
+
+    state = make_state(pos=(4, 3), pickup=False)
+    features = future_survival_features(
+        state.board,
+        (4, 4),
+        {(4, 3)},
+        depth=SURVIVAL_SEARCH_DEPTH,
+        beam_width=SURVIVAL_BEAM_WIDTH,
+    )
+
+    assert features["survival_depth"] == float(SURVIVAL_SEARCH_DEPTH)
+    assert features["survival_resilience"] >= 0.0
+
+
+def test_movement_evaluator_includes_post_trail_bottleneck_features():
+    state = make_state(pos=(4, 3), pickup=False)
+    features = extract_features(state, move("E"))
+
+    assert 0.0 <= features["post_trail_area"] <= 1.0
+    assert 0.0 <= features["bottleneck_risk"] <= 1.0
+    assert features["post_trail_exits"] >= 0.0
+    assert features["survival_resilience"] >= 0.0

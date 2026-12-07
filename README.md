@@ -69,7 +69,8 @@ While `play.py` is running, open `http://127.0.0.1:3000` (or the port logged at 
 
 The competition entry point in `play.py` uses `warcore_integration.py` rather
 than random movement. The strategy evaluates reachable area, escape routes,
-trail-aware short-horizon survival, territory, pickup progress, opponent
+bounded depth-5 trail-aware beam search, post-trail connected-component
+analysis, bottleneck risk, territory, pickup progress, opponent
 collision risk, fog-of-war opponent possibilities, and active bomb danger.
 
 Bomb placement is intentionally conservative: the bot only offers a bomb

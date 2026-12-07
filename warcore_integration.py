@@ -22,24 +22,30 @@ from vendor.warcore.evaluation.state_evaluator import StateEvaluator
 # Scores are deliberately conservative: survival and collision avoidance
 # matter more than short-term pickup progress.
 WEIGHTS = {
-    "reachable_area": 20.0,          # normalized to [0, 1]
-    "escape_routes": 2.0,
-    "mobility": 0.45,
-    "territory_advantage": 16.0,     # normalized to [-1, 1]
-    "pickup_progress": 1.25,
-    "opponent_pressure": -1.0,
-    "opponent_proximity": -1.0,
-    "collision_risk": -14.0,
-    "dead_end": -12.0,
-    "survival_depth": 3.0,
-    "future_exits": 0.65,
+    # Static area is retained as a weak tie-breaker; it can overstate
+    # usable territory when the current square is a trail bottleneck.
+    "reachable_area": 5.0,           # normalized to [0, 1]
+    "post_trail_area": 22.0,         # best region after leaving candidate square
+    "bottleneck_risk": -16.0,        # normalized to [0, 1]
+    "escape_routes": 1.5,
+    "mobility": 0.25,
+    "territory_advantage": 8.0,      # normalized to [-1, 1]
+    "pickup_progress": 0.65,
+    "opponent_pressure": -0.75,
+    "opponent_proximity": -1.25,
+    "collision_risk": -18.0,
+    "dead_end": -18.0,
+    "survival_depth": 2.5,
+    "future_exits": 0.5,
+    "survival_resilience": 1.0,
     "active_bomb_risk": -100.0,
     "bomb_threat": 35.0,
     "bomb_escape": 0.15,
     "bomb_waste": -100.0,
 }
 
-SURVIVAL_SEARCH_DEPTH = 3
+SURVIVAL_SEARCH_DEPTH = 5
+SURVIVAL_BEAM_WIDTH = 12
 BOARD_CELLS = 81
 
 
@@ -167,51 +173,136 @@ def chebyshev(a, b):
 # FUTURE SURVIVAL SEARCH
 # ============================================================
 
-def future_survival_features(board, start, blocked, depth=3):
-    """Exhaustively search short self-avoiding paths with permanent trails.
+def post_trail_territory_features(board, start, blocked):
+    """Measure the largest region available after leaving ``start``.
 
-    The previous square becomes a trail after each simulated move. This is a
-    bounded single-agent approximation; opponent responses are evaluated
-    separately through opponent belief and collision features.
+    Removing the current square may split its reachable area into several
+    components. We enumerate those components once and score the best one,
+    rather than treating their union as territory the agent can traverse.
     """
+    permanent = set(board.obstacles) | set(board.trails) | set(blocked)
+    permanent.discard(start)
+    first_steps = tuple(neighbors(board, start, permanent))
+    if not first_steps:
+        return {
+            "post_trail_area": 0.0,
+            "bottleneck_risk": 1.0,
+            "post_trail_exits": 0.0,
+        }
 
-    if depth < 0:
-        raise ValueError("Search depth cannot be negative.")
-
-    permanent_blocked = frozenset(
-        set(board.obstacles) | set(board.trails) | set(blocked)
-    )
-
-    if not board.in_bounds(*start) or start in permanent_blocked:
-        return {"survival_depth": 0.0, "future_exits": 0.0}
-
-    best_depth = 0
+    after_leaving = permanent | {start}
+    remaining = set(first_steps)
+    component_sizes = []
     best_exits = 0
 
-    def visit(position, created_trails, steps):
-        nonlocal best_depth, best_exits
+    while remaining:
+        seed = remaining.pop()
+        component = flood_fill(board, seed, after_leaving)
+        remaining.difference_update(component)
+        component_sizes.append(len(component))
+        exits = sum(
+            1 for _ in neighbors(board, seed, after_leaving | {seed})
+        )
+        best_exits = max(best_exits, exits)
 
-        unavailable = permanent_blocked | created_trails
-        available = tuple(neighbors(board, position, unavailable))
+    best_area = max(component_sizes, default=0)
+    apparent_area = 1 + sum(component_sizes)
+    bottleneck_risk = 1.0 - (best_area / max(1, apparent_area))
 
-        if steps > best_depth:
-            best_depth = steps
-            best_exits = len(available)
-        elif steps == best_depth:
-            best_exits = max(best_exits, len(available))
+    return {
+        "post_trail_area": float(best_area / BOARD_CELLS),
+        "bottleneck_risk": float(max(0.0, min(1.0, bottleneck_risk))),
+        "post_trail_exits": float(best_exits),
+    }
 
-        if steps >= depth or not available:
-            return
 
-        next_trails = created_trails | frozenset((position,))
-        for nxt in available:
-            visit(nxt, next_trails, steps + 1)
+def future_survival_features(
+    board,
+    start,
+    blocked,
+    depth=3,
+    beam_width=20,
+):
+    """Bounded beam search over self-avoiding paths with permanent trails.
 
-    visit(start, frozenset(), 0)
+    Every simulated move permanently blocks the square just vacated. The
+    beam is ranked with local one- and two-step escape options rather than
+    running a full-board flood fill for every search node. This keeps work
+    predictable on the 9x9 board.
+    """
+    if depth < 0:
+        raise ValueError("Search depth cannot be negative.")
+    if beam_width < 1:
+        raise ValueError("Beam width must be positive.")
+
+    permanent = frozenset(
+        set(board.obstacles) | set(board.trails) | set(blocked)
+    )
+    if not board.in_bounds(*start) or start in permanent:
+        return {"survival_depth": 0.0, "future_exits": 0.0}
+
+    # Node: position, permanent blockers, minimum exits and minimum
+    # second-step exits encountered along this path.
+    beam = [(start, permanent, 9, 9)]
+    best_depth = 0
+    best_exits = 0
+    best_resilience = 0
+
+    for level in range(depth + 1):
+        next_nodes = {}
+        for position, blocked_now, min_exits, min_second_exits in beam:
+            available = tuple(neighbors(board, position, blocked_now))
+
+            if level == depth or not available:
+                if level > best_depth:
+                    best_depth = level
+                    best_exits = len(available)
+                    best_resilience = min_second_exits
+                elif level == best_depth:
+                    best_exits = max(best_exits, len(available))
+                    best_resilience = max(best_resilience, min_second_exits)
+                continue
+
+            # Moving away makes the current square a permanent trail.
+            next_blocked = blocked_now | frozenset((position,))
+            for nxt in available:
+                nxt_moves = tuple(neighbors(board, nxt, next_blocked))
+                nxt_exits = len(nxt_moves)
+                second_exits = 0
+                if nxt_moves:
+                    blocked_after_nxt = next_blocked | frozenset((nxt,))
+                    second_exits = max(
+                        sum(1 for _ in neighbors(board, following, blocked_after_nxt))
+                        for following in nxt_moves
+                    )
+
+                route_min_exits = min(min_exits, nxt_exits)
+                route_min_second = min(min_second_exits, second_exits)
+                key = (nxt, next_blocked)
+                node = (nxt, next_blocked, route_min_exits, route_min_second)
+                previous = next_nodes.get(key)
+                if previous is None or (
+                    route_min_second, route_min_exits
+                ) > (previous[3], previous[2]):
+                    next_nodes[key] = node
+
+        if not next_nodes:
+            break
+
+        ranked = sorted(
+            next_nodes.values(),
+            key=lambda node: (
+                node[3], node[2],
+                sum(1 for _ in neighbors(board, node[0], node[1])),
+            ),
+            reverse=True,
+        )
+        beam = ranked[:beam_width]
 
     return {
         "survival_depth": float(best_depth),
         "future_exits": float(best_exits),
+        "survival_resilience": float(best_resilience),
     }
 
 
@@ -496,11 +587,17 @@ def extract_features(
     else:
         mobility = 0.0
 
+    post_trail = post_trail_territory_features(
+        board=board,
+        start=target,
+        blocked=own_blocked,
+    )
     future = future_survival_features(
         board=board,
         start=target,
         blocked=own_blocked,
         depth=SURVIVAL_SEARCH_DEPTH,
+        beam_width=SURVIVAL_BEAM_WIDTH,
     )
 
     # Territory race against the visible opponent.
@@ -564,6 +661,10 @@ def extract_features(
 
     return {
         "reachable_area": float(len(own_distances) / BOARD_CELLS),
+        "post_trail_area": post_trail["post_trail_area"],
+        "bottleneck_risk": post_trail["bottleneck_risk"],
+        "post_trail_exits": post_trail["post_trail_exits"],
+        "survival_resilience": future.get("survival_resilience", 0.0),
         "escape_routes": float(exits),
         "mobility": float(mobility),
         "territory_advantage": float(territory_advantage),

@@ -6,7 +6,9 @@
 - `OpponentBelief` stores an exact position while the opponent is visible and propagates a conservative set of possible positions while hidden.
 - Candidate moves are scored for reachable area, immediate exits, local mobility, territory race, pickup progress, collision risk, opponent proximity, short-horizon trail-aware survival, and active-bomb danger.
 - Bomb placement is offered only when our escape path exists and a currently visible opponent has no modeled escape path for that countdown.
-- The movement search is bounded to depth 3. It is intentionally not an unbounded search.
+- The movement search uses bounded beam search to depth 5 with beam width 12. Each simulated move permanently blocks the square just vacated; local one- and two-step escape counts rank candidate paths.
+- Post-trail territory analysis removes the candidate square (as it becomes a trail on the next move), finds the resulting connected components, and scores the largest component rather than assuming all cells connected through the candidate remain usable.
+- Bottleneck risk measures how much apparent connected territory is lost when the candidate square becomes a trail. This directly targets self-confinement through articulation-like cells.
 
 ## Mechanics assumptions used
 
