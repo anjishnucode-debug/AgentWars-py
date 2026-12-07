@@ -1,4 +1,5 @@
-﻿"""AgentWars survival-aware WARCORE integration."""
+"""AgentWars SDK bridge to WARCORE with bounded tactical evaluation."""
+
 from __future__ import annotations
 
 from collections import deque
@@ -12,27 +13,100 @@ from client import (
     move,
     place_bomb,
 )
+
 from vendor.warcore.agent.decision_pipeline import DecisionPipeline
 from vendor.warcore.agent.fallback import NoLegalActionsError
 from vendor.warcore.evaluation.state_evaluator import StateEvaluator
 
 
+# Scores are deliberately conservative: survival and collision avoidance
+# matter more than short-term pickup progress.
 WEIGHTS = {
-    "reachable_area": 1.0,
-    "escape_routes": 2.5,
-    "mobility": 0.65,
-    "territory_advantage": 0.9,
-    "pickup_progress": 2.0,
-    "opponent_pressure": -1.4,
-    "dead_end": -5.0,
-    "bomb_threat": 8.0,
-    "bomb_escape": 1.5,
+    "reachable_area": 20.0,          # normalized to [0, 1]
+    "escape_routes": 2.0,
+    "mobility": 0.45,
+    "territory_advantage": 16.0,     # normalized to [-1, 1]
+    "pickup_progress": 1.25,
+    "opponent_pressure": -1.0,
+    "opponent_proximity": -1.0,
+    "collision_risk": -14.0,
+    "dead_end": -12.0,
+    "survival_depth": 3.0,
+    "future_exits": 0.65,
+    "active_bomb_risk": -100.0,
+    "bomb_threat": 35.0,
+    "bomb_escape": 0.15,
     "bomb_waste": -100.0,
 }
 
+SURVIVAL_SEARCH_DEPTH = 3
+BOARD_CELLS = 81
+
+
+class OpponentBelief:
+    """Conservative set-valued opponent tracker for 5x5 fog of war.
+
+    A visible opponent collapses the belief to one exact square. When hidden,
+    the set is propagated one legal-looking step per elapsed turn. Unknown
+    trails are not used to prune the set because remembered trails may have
+    been cleared by a bomb outside the current vision window. Obstacles are
+    permanent and are always respected.
+    """
+
+    def __init__(self, start_position, obstacles=()):
+        self.possible_positions = {tuple(start_position)}
+        self.obstacles = {tuple(p) for p in obstacles}
+        self.last_turn: int | None = None
+        self.last_seen: tuple[int, int] | None = tuple(start_position)
+
+    def update(self, state: TurnState) -> set[tuple[int, int]]:
+        board = state.board
+
+        if state.opp is not None:
+            exact = tuple(state.opp)
+            self.possible_positions = {exact}
+            self.last_seen = exact
+            self.last_turn = state.t
+            return set(self.possible_positions)
+
+        if self.last_turn is None:
+            # At the first observation the supplied opponent start square is
+            # still the best known current position; no turn has elapsed yet.
+            steps = 0
+        else:
+            steps = max(0, min(9, state.t - self.last_turn))
+
+        for _ in range(steps):
+            expanded: set[tuple[int, int]] = set()
+            for r, c in self.possible_positions:
+                for dr, dc in DIR_DELTAS.values():
+                    nxt = (r + dr, c + dc)
+                    if not board.in_bounds(*nxt):
+                        continue
+                    if nxt in self.obstacles:
+                        continue
+                    expanded.add(nxt)
+            self.possible_positions = expanded
+
+        self.last_turn = state.t
+
+        # If the opponent is hidden, it cannot currently occupy a square
+        # that should be visible through the 5x5 vision window.
+        self.possible_positions = {
+            p for p in self.possible_positions
+            if not board.in_vision(*p)
+        }
+
+        return set(self.possible_positions)
+
+
+# ============================================================
+# BASIC BOARD HELPERS
+# ============================================================
 
 def destination(state: TurnState, action: Action):
-    """Return a movement destination if legal under known board constraints."""
+    """Return a movement destination if it is legal under known constraints."""
+
     if action.kind != "MOVE" or action.dir not in DIR_DELTAS:
         return None
 
@@ -54,6 +128,8 @@ def destination(state: TurnState, action: Action):
 
 
 def neighbors(board, pos, blocked):
+    """Yield in-bounds neighboring cells not present in blocked."""
+
     r, c = pos
     for direction in DIRECTIONS:
         dr, dc = DIR_DELTAS[direction]
@@ -63,6 +139,8 @@ def neighbors(board, pos, blocked):
 
 
 def flood_fill(board, start, blocked):
+    """Return shortest static distances from start over known free cells."""
+
     if not board.in_bounds(*start) or start in blocked:
         return {}
 
@@ -80,82 +158,109 @@ def flood_fill(board, start, blocked):
 
 
 def chebyshev(a, b):
+    """Eight-direction grid distance."""
+
     return max(abs(a[0] - b[0]), abs(a[1] - b[1]))
 
 
-def find_bomb_escape_path(
-    state: TurnState,
-    countdown: int,
-) -> tuple[str, ...] | None:
-    """Find a movement sequence that survives a hypothetical bomb explosion.
+# ============================================================
+# FUTURE SURVIVAL SEARCH
+# ============================================================
 
-    The bomb is placed at the current position. Placement consumes this turn.
-    The agent then gets exactly `countdown` movement opportunities before the
-    explosion, according to the supplied game timing.
+def future_survival_features(board, start, blocked, depth=3):
+    """Exhaustively search short self-avoiding paths with permanent trails.
 
-    Each movement leaves a permanent trail on the previous square, except the
-    initial bomb square, which is occupied by the bomb.
-
-    Obstacles, existing trails, the bomb square, and the currently visible
-    opponent position are treated as blocked. Obstacles are never removed.
-
-    Returns a safe path of directions, or None if no path is found.
+    The previous square becomes a trail after each simulated move. This is a
+    bounded single-agent approximation; opponent responses are evaluated
+    separately through opponent belief and collision features.
     """
-    if countdown not in (2, 3, 4, 5):
-        raise ValueError("Countdown must be between 2 and 5.")
 
-    board = state.board
-    bomb_pos = state.pos
+    if depth < 0:
+        raise ValueError("Search depth cannot be negative.")
 
-    # Do not plan a second bomb while another bomb is already active.
-    if state.placed is not None:
+    permanent_blocked = frozenset(
+        set(board.obstacles) | set(board.trails) | set(blocked)
+    )
+
+    if not board.in_bounds(*start) or start in permanent_blocked:
+        return {"survival_depth": 0.0, "future_exits": 0.0}
+
+    best_depth = 0
+    best_exits = 0
+
+    def visit(position, created_trails, steps):
+        nonlocal best_depth, best_exits
+
+        unavailable = permanent_blocked | created_trails
+        available = tuple(neighbors(board, position, unavailable))
+
+        if steps > best_depth:
+            best_depth = steps
+            best_exits = len(available)
+        elif steps == best_depth:
+            best_exits = max(best_exits, len(available))
+
+        if steps >= depth or not available:
+            return
+
+        next_trails = created_trails | frozenset((position,))
+        for nxt in available:
+            visit(nxt, next_trails, steps + 1)
+
+    visit(start, frozenset(), 0)
+
+    return {
+        "survival_depth": float(best_depth),
+        "future_exits": float(best_exits),
+    }
+
+
+# ============================================================
+# ESCAPE SEARCHES
+# ============================================================
+
+def _find_path_outside_blast(
+    board,
+    start,
+    bomb_pos,
+    countdown,
+    blocked,
+):
+    """Find an exact-length path ending outside the bomb's 3x3 blast."""
+
+    if countdown < 0:
         return None
 
-    initial_trails = frozenset(board.trails)
-    initial_path: tuple[str, ...] = ()
+    permanent_blocked = set(blocked)
+    permanent_blocked.discard(start)
+    permanent_blocked.add(bomb_pos)
 
-    # State: (position, trails created/known, path).
-    queue = deque([(bomb_pos, initial_trails, initial_path)])
-
-    # Avoid revisiting identical position/trail configurations at the same
-    # depth. The depth is part of the key because the deadline is exact.
+    queue = deque([(start, frozenset(), ())])
     visited = set()
 
-    permanent_blocked = set(board.obstacles)
-    if state.opp is not None:
-        permanent_blocked.add(state.opp)
-
     while queue:
-        pos, trails, path = queue.popleft()
-        steps_taken = len(path)
+        position, created_trails, path = queue.popleft()
+        steps = len(path)
 
-        if steps_taken == countdown:
-            if chebyshev(pos, bomb_pos) > 1:
+        if steps == countdown:
+            if chebyshev(position, bomb_pos) > 1:
                 return path
             continue
 
-        blocked = permanent_blocked | set(trails) | {bomb_pos}
-
-        if state.placed is not None:
-            blocked.add(state.placed.pos)
+        unavailable = permanent_blocked | set(created_trails)
 
         for direction in DIRECTIONS:
             dr, dc = DIR_DELTAS[direction]
-            target = (pos[0] + dr, pos[1] + dc)
+            target = (position[0] + dr, position[1] + dc)
 
             if not board.in_bounds(*target):
                 continue
-            if target in blocked:
+            if target in unavailable or target == bomb_pos:
                 continue
 
-            # Moving away leaves a permanent trail on the previous square.
-            # The initial square is occupied by the bomb, not a player trail.
-            next_trails = trails
-            if pos != bomb_pos:
-                next_trails = frozenset((*trails, pos))
-
+            next_trails = created_trails | frozenset((position,))
             next_path = path + (direction,)
-            next_depth = steps_taken + 1
+            next_depth = steps + 1
 
             if next_depth == countdown:
                 if chebyshev(target, bomb_pos) > 1:
@@ -165,94 +270,271 @@ def find_bomb_escape_path(
             key = (target, next_trails, next_depth)
             if key in visited:
                 continue
-
             visited.add(key)
             queue.append((target, next_trails, next_path))
 
     return None
 
 
+def find_bomb_escape_path(state: TurnState, countdown: int):
+    """Find our escape route after placing a bomb on our current square.
+
+    Assumes the agent receives exactly `countdown` subsequent movement
+    opportunities. Obstacles survive blasts, as confirmed by the organizer.
+    """
+
+    if countdown not in (2, 3, 4, 5):
+        raise ValueError("Countdown must be between 2 and 5.")
+    if state.placed is not None:
+        return None
+
+    blocked = set(state.board.obstacles) | set(state.board.trails)
+    if state.opp is not None:
+        blocked.add(state.opp)
+
+    return _find_path_outside_blast(
+        board=state.board,
+        start=state.pos,
+        bomb_pos=state.pos,
+        countdown=countdown,
+        blocked=blocked,
+    )
+
+
+def opponent_can_escape_blast(state: TurnState, countdown: int) -> bool:
+    """Return True if the currently visible opponent has an escape route."""
+
+    if state.opp is None:
+        return True
+
+    bomb_pos = state.pos
+    if chebyshev(state.opp, bomb_pos) > 1:
+        return True
+
+    blocked = set(state.board.obstacles) | set(state.board.trails)
+    blocked.add(bomb_pos)
+
+    path = _find_path_outside_blast(
+        board=state.board,
+        start=state.opp,
+        bomb_pos=bomb_pos,
+        countdown=countdown,
+        blocked=blocked,
+    )
+    return path is not None
+
+
+def _active_bomb_risk(state: TurnState, target, own_blocked) -> float:
+    """Estimate whether a move leaves us trapped in an active bomb blast."""
+
+    bomb = state.placed
+    if bomb is None:
+        return 0.0
+
+    if chebyshev(target, bomb.pos) > 1:
+        return 0.0
+
+    if bomb.cd is None:
+        return 1.0
+
+    remaining_moves = max(0, int(bomb.cd) - 1)
+    path = _find_path_outside_blast(
+        board=state.board,
+        start=target,
+        bomb_pos=bomb.pos,
+        countdown=remaining_moves,
+        blocked=own_blocked,
+    )
+    return float(path is None)
+
+
+# ============================================================
+# OPPONENT-AWARE FEATURES
+# ============================================================
+
+def _opponent_risk_features(state, target, opponent_context):
+    """Estimate collision risk and proximity using exact or belief positions."""
+
+    if opponent_context is not None:
+        positions = set(
+            getattr(opponent_context, "possible_positions", set())
+        )
+    elif state.opp is not None:
+        positions = {state.opp}
+    else:
+        positions = set()
+
+    if not positions:
+        return {
+            "collision_risk": 0.0,
+            "opponent_proximity": 0.0,
+        }
+
+    # A hidden opponent's remembered trail may have been cleared outside
+    # vision, so only permanent obstacles are used for this conservative
+    # reachability envelope.
+    possible_sources = 0
+    min_distance = 9
+
+    for opponent_pos in positions:
+        min_distance = min(
+            min_distance,
+            chebyshev(target, opponent_pos),
+        )
+
+        can_reach_target = False
+        for dr, dc in DIR_DELTAS.values():
+            if (
+                opponent_pos[0] + dr,
+                opponent_pos[1] + dc,
+            ) == target:
+                can_reach_target = True
+                break
+
+        if can_reach_target:
+            possible_sources += 1
+
+    collision_risk = possible_sources / max(1, len(positions))
+    proximity = float(max(0, 3 - min_distance))
+
+    return {
+        "collision_risk": float(collision_risk),
+        "opponent_proximity": proximity,
+    }
+
+
+# ============================================================
+# FEATURE EXTRACTION
+# ============================================================
+
 def extract_features(
     state: TurnState,
     action: Action,
     opponent_context: Any = None,
-):
-    del opponent_context
+) -> dict[str, float]:
+    """Extract numerical features for WARCORE's weighted evaluator."""
+
     board = state.board
+
+    # --------------------------------------------------------
+    # BOMB ACTION
+    # --------------------------------------------------------
 
     if action.kind == "BOMB":
         countdown = action.cd
-        if countdown not in (2, 3, 4, 5):
+
+        if (
+            countdown not in (2, 3, 4, 5)
+            or not state.has_bomb
+            or state.placed is not None
+        ):
             return {
                 "bomb_threat": 0.0,
                 "bomb_escape": 0.0,
                 "bomb_waste": 1.0,
             }
 
-        path = find_bomb_escape_path(state, countdown)
-        safe = path is not None
-
-        opponent_near = (
+        own_path = find_bomb_escape_path(state, countdown)
+        opponent_trapped = (
             state.opp is not None
             and chebyshev(state.pos, state.opp) <= 1
+            and not opponent_can_escape_blast(state, countdown)
         )
+        useful = own_path is not None and opponent_trapped
 
         return {
-            "bomb_threat": float(opponent_near and safe),
-            "bomb_escape": float(len(path)) if safe else 0.0,
-            "bomb_waste": float(not (opponent_near and safe)),
+            "bomb_threat": float(useful),
+            "bomb_escape": float(len(own_path)) if own_path else 0.0,
+            "bomb_waste": float(not useful),
         }
+
+    # --------------------------------------------------------
+    # MOVEMENT ACTION
+    # --------------------------------------------------------
 
     target = destination(state, action)
     if target is None:
         return {"dead_end": 1.0}
 
-    blocked = set(board.obstacles) | set(board.trails) | {state.pos}
+    blocked = (
+        set(board.obstacles)
+        | set(board.trails)
+        | {state.pos}
+    )
 
     if state.opp is not None:
         blocked.add(state.opp)
+
     if state.placed is not None:
         blocked.add(state.placed.pos)
 
     own_blocked = blocked - {target}
-    distances = flood_fill(board, target, own_blocked)
+
+    # Static connected area.
+    own_distances = flood_fill(board, target, own_blocked)
 
     exits = sum(
-        1 for _ in neighbors(board, target, own_blocked | {target})
+        1 for _ in neighbors(
+            board,
+            target,
+            own_blocked | {target},
+        )
     )
 
-    if distances:
+    # Average local mobility over the connected region.
+    if own_distances:
         mobility = sum(
-            sum(1 for _ in neighbors(board, cell, own_blocked | {cell}))
-            for cell in distances
-        ) / len(distances)
+            sum(
+                1 for _ in neighbors(
+                    board,
+                    cell,
+                    own_blocked | {cell},
+                )
+            )
+            for cell in own_distances
+        ) / len(own_distances)
     else:
         mobility = 0.0
 
-    territory = 0.0
+    future = future_survival_features(
+        board=board,
+        start=target,
+        blocked=own_blocked,
+        depth=SURVIVAL_SEARCH_DEPTH,
+    )
 
+    # Territory race against the visible opponent.
+    territory_advantage = 0.0
     if state.opp is not None:
-        opp_blocked = (
+        opponent_blocked = (
             set(board.obstacles)
             | set(board.trails)
             | {state.pos, target}
         )
         if state.placed is not None:
-            opp_blocked.add(state.placed.pos)
+            opponent_blocked.add(state.placed.pos)
 
-        opp_distances = flood_fill(board, state.opp, opp_blocked)
+        opponent_distances = flood_fill(
+            board,
+            state.opp,
+            opponent_blocked,
+        )
+
         own_wins = 0
-        opp_wins = 0
+        opponent_wins = 0
 
-        for cell, own_distance in distances.items():
-            other_distance = opp_distances.get(cell)
-            if other_distance is None or own_distance < other_distance:
+        for cell, own_distance in own_distances.items():
+            opp_distance = opponent_distances.get(cell)
+            if opp_distance is None or own_distance < opp_distance:
                 own_wins += 1
-            elif other_distance < own_distance:
-                opp_wins += 1
+            elif opp_distance < own_distance:
+                opponent_wins += 1
 
-        territory = float(own_wins - opp_wins)
+        territory_advantage = (
+            (own_wins - opponent_wins) / BOARD_CELLS
+        )
 
+    # Pickup is the centre square, when the server reports it available.
     pickup_progress = 0.0
     if board.pickup:
         pickup_progress = float(
@@ -262,24 +544,52 @@ def extract_features(
 
     opponent_pressure = 0.0
     if state.opp is not None:
-        distance_to_opponent = chebyshev(target, state.opp)
-        if distance_to_opponent <= 1:
+        distance = chebyshev(target, state.opp)
+        if distance <= 1:
             opponent_pressure = 2.0
-        elif distance_to_opponent == 2:
+        elif distance == 2:
             opponent_pressure = 1.0
 
+    opponent_risk = _opponent_risk_features(
+        state,
+        target,
+        opponent_context,
+    )
+
+    active_bomb_risk = _active_bomb_risk(
+        state,
+        target,
+        own_blocked,
+    )
+
     return {
-        "reachable_area": float(len(distances)),
+        "reachable_area": float(len(own_distances) / BOARD_CELLS),
         "escape_routes": float(exits),
-        "mobility": mobility,
-        "territory_advantage": territory,
-        "pickup_progress": pickup_progress,
-        "opponent_pressure": opponent_pressure,
+        "mobility": float(mobility),
+        "territory_advantage": float(territory_advantage),
+        "pickup_progress": float(pickup_progress),
+        "opponent_pressure": float(opponent_pressure),
+        "opponent_proximity": opponent_risk["opponent_proximity"],
+        "collision_risk": opponent_risk["collision_risk"],
         "dead_end": float(exits <= 1),
+        "survival_depth": future["survival_depth"],
+        "future_exits": future["future_exits"],
+        "active_bomb_risk": active_bomb_risk,
     }
 
 
-def balanced_strategy(observation, legal_actions, scores, opponent_context):
+# ============================================================
+# WARCORE STRATEGY AND ACTION PARSING
+# ============================================================
+
+def balanced_strategy(
+    observation,
+    legal_actions,
+    scores,
+    opponent_context,
+):
+    """Choose the highest-scoring legal candidate deterministically."""
+
     del observation, opponent_context
 
     if not legal_actions:
@@ -287,11 +597,16 @@ def balanced_strategy(observation, legal_actions, scores, opponent_context):
     if len(legal_actions) != len(scores):
         raise ValueError("Action and score counts differ.")
 
-    index = max(range(len(scores)), key=lambda i: scores[i])
-    return legal_actions[index]
+    best_index = max(
+        range(len(scores)),
+        key=lambda index: scores[index],
+    )
+    return legal_actions[best_index]
 
 
 def parse_observation(state: TurnState):
+    """Build legal movement and tactically justified bomb candidates."""
+
     actions = []
 
     for direction in state.board.legal_moves():
@@ -299,23 +614,36 @@ def parse_observation(state: TurnState):
         if destination(state, candidate) is not None:
             actions.append(candidate)
 
-    # Only offer countdowns for which the evaluator finds a complete
-    # escape path. A bomb is never added merely because the agent owns one.
-    if state.has_bomb and state.placed is None:
-        for countdown in (2, 3, 4, 5):
-            if find_bomb_escape_path(state, countdown) is not None:
-                actions.append(place_bomb(countdown))
+    # Do not waste a bomb on a merely nearby opponent. Only offer a bomb
+    # when we have an escape and the visible opponent cannot escape the blast.
+    if state.has_bomb and state.placed is None and state.opp is not None:
+        if chebyshev(state.pos, state.opp) <= 1:
+            for countdown in (2, 3, 4, 5):
+                own_path = find_bomb_escape_path(state, countdown)
+                opponent_escapes = opponent_can_escape_blast(
+                    state,
+                    countdown,
+                )
+                if own_path is not None and not opponent_escapes:
+                    actions.append(place_bomb(countdown))
 
     return state, actions
 
 
 def format_action(action: Action) -> Action:
+    """Validate the selected SDK action type."""
+
     if not isinstance(action, Action):
         raise TypeError("Expected a client.types.Action.")
     return action
 
 
-def build_decision_pipeline(rng=None) -> DecisionPipeline[TurnState, Action]:
+def build_decision_pipeline(
+    rng=None,
+    opponent_context=None,
+) -> DecisionPipeline:
+    """Construct WARCORE; `rng` remains for backward-compatible callers."""
+
     del rng
 
     return DecisionPipeline(
@@ -323,18 +651,25 @@ def build_decision_pipeline(rng=None) -> DecisionPipeline[TurnState, Action]:
         selection_policy=lambda observation, context: "balanced",
         feature_extractor=extract_features,
         state_evaluator=StateEvaluator(WEIGHTS),
+        opponent_context=opponent_context,
     )
 
 
 def choose_action(
     state: TurnState,
-    pipeline: DecisionPipeline[TurnState, Action],
+    pipeline: DecisionPipeline,
 ) -> Action:
+    """Choose an action from the SDK-derived candidate list."""
+
     observation, legal_actions = parse_observation(state)
 
     if not legal_actions:
         raise NoLegalActionsError(
-            "No legal movement or safe bomb action exists; SDK has no pass action."
+            "No legal movement or tactically safe bomb action exists."
         )
 
-    return format_action(pipeline.choose_action(observation, legal_actions))
+    selected = pipeline.choose_action(
+        observation,
+        legal_actions,
+    )
+    return format_action(selected)

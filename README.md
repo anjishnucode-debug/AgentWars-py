@@ -63,3 +63,27 @@ Edit `play.py` and implement:
 While `play.py` is running, open `http://127.0.0.1:3000` (or the port logged at startup) to inspect:
 - 9x9 grid with bright 5x5 fog-of-war vision box and dimmed remembered trails/cells
 - Turn scrubber, HUD (turn, strikes, bomb status, match result), and live event log
+
+
+## WARCORE Strategy
+
+The competition entry point in `play.py` uses `warcore_integration.py` rather
+than random movement. The strategy evaluates reachable area, escape routes,
+trail-aware short-horizon survival, territory, pickup progress, opponent
+collision risk, fog-of-war opponent possibilities, and active bomb danger.
+
+Bomb placement is intentionally conservative: the bot only offers a bomb
+when it has a modeled escape route and a currently visible opponent has no
+modeled route outside the blast by the selected countdown.
+
+Run the local regression suite and synthetic decision benchmark with:
+
+```bash
+python -m pytest -q
+python -m compileall -q .
+python bench_strategy.py --iterations 500
+```
+
+The benchmark measures local decision computation only; it does not include
+network latency or prove performance on the tournament server. See
+`STRATEGY_NOTES.md` for assumptions and known limitations.

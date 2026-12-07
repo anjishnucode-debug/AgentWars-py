@@ -1,50 +1,25 @@
-"""AgentWars Python starter entry point.
-
-Edit `setup_match`, `on_turn`, and `on_match_end` below to implement your bot.
-Configure SERVER_URL, TEAM_NAME, TEAM_TOKEN, and VIEWER_PORT via env vars.
-Do NOT modify anything inside `client/`.
-
-Available Actions (returned by `on_turn`):
-
-1. `move(direction)`
-    Moves your agent 1 tile in the given compass direction:
-    `'N'`, `'NE'`, `'E'`, `'SE'`, `'S'`, `'SW'`, `'W'`, or `'NW'`.
-    - Leaves a permanent trail on the tile you moved from.
-    - Cannot move out of bounds, into obstacles, into existing trails,
-      or onto the opponent's current tile (`state.board.legal_moves()` lists valid moves).
-    - Stepping onto the center tile `(4, 4)` when `state.pickup` is `True`
-      picks up the bomb (`state.has_bomb` becomes `True`).
-
-2. `place_bomb(countdown)`
-    Places a bomb on your current tile with a fuse of `2`, `3`, `4`, or `5` turns.
-    - Requires `state.has_bomb` to be `True` (otherwise the server rejects it).
-    - Consumes your turn: you stay in place and do not leave a new trail.
-    - When the countdown reaches `0`, it detonates in a 3x3 blast centered on
-      the bomb's tile, destroying trails but NOT obstacles, and eliminating any agent
-      caught inside (hitting both agents results in a draw).
-"""
+"""AgentWars competition entry point backed by the WARCORE decision pipeline."""
 
 from __future__ import annotations
 
-import random
 from typing import Any
 
-from client import (
-    Action,
-    EndInfo,
-    StartInfo,
-    TurnState,
-    move,
-    run_agent,
+from client import Action, EndInfo, StartInfo, TurnState, run_agent
+from vendor.warcore.agent.fallback import NoLegalActionsError
+from warcore_integration import (
+    OpponentBelief,
+    build_decision_pipeline,
+    choose_action,
+    parse_observation,
 )
-from warcore_integration import build_decision_pipeline, choose_action
 
-# Persistent state shared across all matches in a session.
 tournament_state: dict[str, Any] = {
     "matches": 0,
     "wins": 0,
     "draws": 0,
     "losses": 0,
+    "decision_errors": 0,
+    "fallback_actions": 0,
 }
 
 
@@ -52,14 +27,43 @@ def setup_match(
     start: StartInfo,
     tournament_state: dict[str, Any],
 ) -> dict[str, Any]:
-    """Called once when a match starts. Return your per-match state."""
-    rng = random.Random()
+    """Create per-match strategy state and opponent belief."""
+
+    for key, default in (
+        ("matches", 0),
+        ("wins", 0),
+        ("draws", 0),
+        ("losses", 0),
+        ("decision_errors", 0),
+        ("fallback_actions", 0),
+    ):
+        tournament_state.setdefault(key, default)
+
+    belief = OpponentBelief(
+        start_position=start.opp_start,
+        obstacles=start.obstacles,
+    )
+    pipeline = build_decision_pipeline(opponent_context=belief)
+
     return {
         "match_id": start.match_id,
         "you": start.you,
-        "rng": rng,
-        "decision_pipeline": build_decision_pipeline(rng),
+        "opponent_belief": belief,
+        "pipeline": pipeline,
+        "turns_decided": 0,
     }
+
+
+def _safe_fallback(state: TurnState) -> Action:
+    """Return a known candidate if strategy evaluation unexpectedly fails."""
+
+    _, candidates = parse_observation(state)
+    if candidates:
+        return candidates[0]
+
+    raise NoLegalActionsError(
+        "No legal action exists; the SDK defines no pass action."
+    )
 
 
 def on_turn(
@@ -67,8 +71,27 @@ def on_turn(
     match_state: dict[str, Any],
     tournament_state: dict[str, Any],
 ) -> Action:
-    """Use WARCORE to choose among SDK Action objects for this turn."""
-    return choose_action(state, match_state["decision_pipeline"])
+    """Update opponent belief and return a WARCORE-selected action."""
+
+    belief: OpponentBelief = match_state["opponent_belief"]
+    pipeline = match_state["pipeline"]
+    belief.update(state)
+
+    # Preserve a large margin under the server's 3-second deadline.
+    if 0 < state.deadline_ms <= 100:
+        tournament_state["fallback_actions"] += 1
+        return _safe_fallback(state)
+
+    try:
+        action = choose_action(state, pipeline)
+        match_state["turns_decided"] += 1
+        return action
+    except NoLegalActionsError:
+        raise
+    except Exception:
+        tournament_state["decision_errors"] += 1
+        tournament_state["fallback_actions"] += 1
+        return _safe_fallback(state)
 
 
 def on_match_end(
@@ -76,7 +99,8 @@ def on_match_end(
     match_state: dict[str, Any],
     tournament_state: dict[str, Any],
 ) -> None:
-    """Called when a match finishes. Update `tournament_state` across matches."""
+    """Update session-level match statistics."""
+
     tournament_state["matches"] += 1
     if end.is_draw:
         tournament_state["draws"] += 1

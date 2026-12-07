@@ -374,3 +374,210 @@ def test_escape_search_treats_visible_opponent_as_blocked():
         r += dr
         c += dc
         assert (r, c) != state.opp
+def test_future_survival_reaches_depth_three_on_open_board():
+    from warcore_integration import future_survival_features
+
+    state = make_state(pos=(4, 3), pickup=False)
+
+    features = extract_features(state, move("E"))
+
+    assert features["survival_depth"] == 3.0
+    assert features["future_exits"] > 0.0
+
+
+def test_future_survival_respects_candidate_trail():
+    from warcore_integration import future_survival_features
+
+    start = (4, 4)
+    previous_position = (4, 3)
+
+    adjacent = {
+        (start[0] + dr, start[1] + dc)
+        for dr, dc in DIR_DELTAS.values()
+    }
+
+    obstacles = adjacent - {previous_position}
+
+    state = make_state(
+        pos=previous_position,
+        obstacles=obstacles,
+        pickup=False,
+    )
+
+    features = future_survival_features(
+        board=state.board,
+        start=start,
+        blocked={previous_position},
+        depth=3,
+    )
+
+    assert features["survival_depth"] == 0.0
+    assert features["future_exits"] == 0.0
+
+
+def test_future_survival_rejects_negative_depth():
+    from warcore_integration import future_survival_features
+
+    state = make_state()
+
+    with pytest.raises(ValueError, match="depth"):
+        future_survival_features(
+            board=state.board,
+            start=state.pos,
+            blocked=set(),
+            depth=-1,
+        )
+
+
+def test_survival_features_are_used_by_movement_evaluator():
+    state = make_state(pos=(4, 3), pickup=False)
+
+    features = extract_features(state, move("E"))
+
+    assert "survival_depth" in features
+    assert "future_exits" in features
+
+    assert features["survival_depth"] > 0.0
+
+# --------------------------------------------------
+# FINAL STRATEGY / ENTRY-POINT REGRESSION TESTS
+# --------------------------------------------------
+
+def test_hidden_opponent_belief_propagates_and_respects_permanent_obstacles():
+    from warcore_integration import OpponentBelief
+
+    state = make_state(pos=(4, 4), pickup=False)
+    belief = OpponentBelief(
+        start_position=(0, 0),
+        obstacles={(0, 1)},
+    )
+
+    positions = belief.update(state)
+
+    assert positions == {(0, 0)}  # first observation preserves the known start square
+    assert all(state.board.in_bounds(*p) for p in positions)
+    assert all(p not in {(0, 1)} for p in positions)
+    assert all(not state.board.in_vision(*p) for p in positions)
+
+
+def test_visible_opponent_collapsing_belief_is_exact():
+    from warcore_integration import OpponentBelief
+
+    state = make_state(pos=(4, 4), opp=(1, 1), pickup=False)
+    belief = OpponentBelief(start_position=(0, 0))
+
+    assert belief.update(state) == {(1, 1)}
+    assert belief.last_seen == (1, 1)
+
+
+def test_opponent_collision_risk_detects_shared_destination():
+    state = make_state(pos=(4, 4), opp=(2, 3), pickup=False)
+
+    features = extract_features(state, move("N"))
+
+    assert features["collision_risk"] == 1.0
+
+
+def test_bomb_is_not_offered_when_visible_opponent_can_escape():
+    state = make_state(
+        pos=(4, 4),
+        opp=(4, 5),
+        has_bomb=True,
+        pickup=False,
+    )
+
+    _, actions = parse_observation(state)
+
+    assert not any(action.kind == "BOMB" for action in actions)
+
+
+def test_bomb_is_offered_when_own_escape_exists_and_opponent_is_trapped():
+    opponent = (4, 5)
+    bomb_position = (4, 4)
+    opponent_neighbors = {
+        (opponent[0] + dr, opponent[1] + dc)
+        for dr, dc in DIR_DELTAS.values()
+    }
+    obstacles = opponent_neighbors - {bomb_position}
+
+    state = make_state(
+        pos=bomb_position,
+        opp=opponent,
+        obstacles=obstacles,
+        has_bomb=True,
+        pickup=False,
+    )
+
+    _, actions = parse_observation(state)
+
+    assert any(action.kind == "BOMB" for action in actions)
+
+
+def test_active_bomb_danger_is_detected():
+    from client import PlacedBomb
+
+    state = make_state(
+        pos=(4, 3),
+        pickup=False,
+        placed=PlacedBomb(pos=(4, 4), pt=4, cd=1),
+    )
+
+    features = extract_features(state, move("N"))
+
+    assert features["active_bomb_risk"] == 1.0
+
+
+def test_play_entrypoint_uses_warcore_and_returns_candidate_action():
+    from play import setup_match, on_turn
+    from client import StartInfo
+
+    state = make_state(pos=(4, 3), pickup=True)
+    start = StartInfo(
+        match_id="test-match",
+        resume_token="test-resume",
+        you="A",
+        size=9,
+        pos=(4, 3),
+        opp_start=(4, 5),
+        obstacles=[],
+        turn_timeout_ms=3000,
+        max_strikes=3,
+    )
+
+    session = {}
+    match_state = setup_match(start, session)
+    action = on_turn(state, match_state, session)
+    _, candidates = parse_observation(state)
+
+    assert action in candidates
+    assert match_state["turns_decided"] == 1
+    assert session["decision_errors"] == 0
+
+
+def test_pipeline_accepts_opponent_context():
+    from warcore_integration import OpponentBelief
+
+    state = make_state(pos=(4, 4), opp=None, pickup=False)
+    belief = OpponentBelief(start_position=(0, 0))
+    belief.update(state)
+
+    pipeline = build_decision_pipeline(opponent_context=belief)
+    action = choose_action(state, pipeline)
+
+    _, candidates = parse_observation(state)
+    assert action in candidates
+
+
+def test_hidden_opponent_belief_expands_after_one_elapsed_turn():
+    from warcore_integration import OpponentBelief
+
+    first = make_state(pos=(4, 4), pickup=False)
+    belief = OpponentBelief(start_position=(0, 0))
+    assert belief.update(first) == {(0, 0)}
+
+    second = make_state(pos=(4, 4), pickup=False)
+    second.t = first.t + 1
+    positions = belief.update(second)
+
+    assert len(positions) > 1
+    assert all(not second.board.in_vision(*p) for p in positions)
